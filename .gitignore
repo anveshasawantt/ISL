@@ -1,6 +1,7 @@
 Alphabets/
 words/
 dataset/
+<<<<<<< Updated upstream
 
 *.mp4
 *.mov
@@ -10,3 +11,9 @@ dataset/
 
 __pycache__/
 *.pyc
+=======
+tutorial/
+>>>>>>> Stashed changes
+app/backend/debug_uploads/
+app/backend/tools/__pycache__/
+.pytest_cache/

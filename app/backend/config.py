@@ -36,10 +36,14 @@ WINDOW_STRIDE_SECONDS = 0.25
 TARGET_FRAMES = 30
 MIN_VISIBLE_HAND_FRAMES = 10
 MIRROR_INPUT = False  # Flips frames horizontally before extraction if True
+DEBUG_SAVE_UPLOADS = True  # Save each upload for debugging
+
 
 PASS_THRESHOLD = 70
 QUIZ_PASS_THRESHOLD = 70
-QUIZ_MAX_QUESTIONS = None  # None means all signs
+QUIZ_MAX_QUESTIONS = 10
+MIN_WINDOW_HAND_RATIO = 0.8  # Minimum hand visibility ratio for a valid window
+QUIZ_MAX_RESETS_PER_QUESTION = None  # Unlimited by default
 
 # Feedback Bands
 FEEDBACK_BANDS = [

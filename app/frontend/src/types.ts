@@ -56,10 +56,12 @@ export interface EvaluateResponse {
   feedback_text: string;
   feedback_details?: FeedbackDetails;
   passed: boolean;
-  detected_sign: string;
-  detected_category: string;
+  detected_sign?: string | null;
+  detected_category?: string | null;
+  detected_confidence?: number | null;
   hands_visible_ratio?: number;
   top3: PredictionProb[];
+  timings_ms?: Record<string, number>;
   error?: string;
   hands_visible_count?: number;
   category_completion?: {

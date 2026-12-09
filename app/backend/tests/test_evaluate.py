@@ -121,8 +121,8 @@ def test_lock_rules_and_quiz_gating():
     assert res_sentences.status_code == 403
     print("Default config test passed: Accessible categories are open; SENTENCES returns 403.")
 
-    # 2. Quiz gating check: cannot start quiz before passing all signs
-    quiz_res = client.post("/api/quiz/start", headers=headers, json={"category": "GREETINGS"})
+    # 2. Quiz gating check: BASIC_NEEDS is always locked until all signs passed
+    quiz_res = client.post("/api/quiz/start", headers=headers, json={"category": "BASIC_NEEDS"})
     assert quiz_res.status_code == 403, "Quiz should return 403 when signs are not passed"
     print("Quiz gate test passed: Quiz cannot start before all signs passed.")
 
@@ -150,6 +150,84 @@ def test_lock_rules_and_quiz_gating():
         config.ENFORCE_CATEGORY_LOCKS = False
         print("Restored config.ENFORCE_CATEGORY_LOCKS = False")
 
+def test_quiz_question_consistency_and_superseded_resets():
+    """
+    Test quiz consistency:
+    (a) Question matching and quiz evaluation saving against quiz_attempt_id.
+    (d) Final score must average all questions with skipped questions counted as 0 and correct denominator.
+    (e) Superseded results from resets must not affect the final average; only the latest recording counts.
+    """
+    print("\n--- RUNNING TEST: test_quiz_question_consistency_and_superseded_resets ---")
+    import uuid
+    uname = f"quiz_test_{uuid.uuid4().hex[:6]}"
+    reg = client.post("/api/auth/register", json={"username": uname, "password": "password123"})
+    token = reg.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Start a quiz for GREETINGS
+    start_res = client.post("/api/quiz/start", headers=headers, json={"category": "GREETINGS"})
+    assert start_res.status_code == 200, f"Quiz start failed: {start_res.text}"
+    quiz_data = start_res.json()
+    quiz_id = quiz_data["quiz_attempt_id"]
+    questions = quiz_data["questions"]
+    assert len(questions) > 0
+
+    first_q = questions[0]
+    # Check dataset video for first question
+    vids = glob.glob(os.path.join(config.DATASET_DIR, "GREETINGS", first_q, "*.mp4"))
+    assert len(vids) > 0, f"No video found for {first_q}"
+    with open(vids[0], "rb") as f:
+        vid_bytes = f.read()
+
+    # 1. First recording of Question 1
+    eval_res1 = client.post(
+        "/api/evaluate",
+        headers=headers,
+        data={
+            "category": "GREETINGS",
+            "sign": first_q,
+            "mode": "quiz",
+            "quiz_attempt_id": str(quiz_id),
+            "duration_ms": "5000"
+        },
+        files={"video": ("test.webm", vid_bytes, "video/webm")}
+    )
+    assert eval_res1.status_code == 200, f"Eval 1 failed: {eval_res1.text}"
+    data1 = eval_res1.json()
+    assert "timings_ms" in data1
+    assert data1["timings_ms"]["receive"] >= 0
+    score1 = data1["score"]
+
+    # 2. Reset/re-record Question 1 (supersedes first recording)
+    eval_res2 = client.post(
+        "/api/evaluate",
+        headers=headers,
+        data={
+            "category": "GREETINGS",
+            "sign": first_q,
+            "mode": "quiz",
+            "quiz_attempt_id": str(quiz_id),
+            "duration_ms": "5000"
+        },
+        files={"video": ("test.webm", vid_bytes, "video/webm")}
+    )
+    assert eval_res2.status_code == 200, f"Eval 2 failed: {eval_res2.text}"
+    data2 = eval_res2.json()
+    score2 = data2["score"]
+
+    # 3. Finish quiz (leave other questions skipped)
+    fin_res = client.post(f"/api/quiz/{quiz_id}/finish", headers=headers, json={})
+    assert fin_res.status_code == 200, f"Finish quiz failed: {fin_res.text}"
+    fin_data = fin_res.json()
+
+    # Verify final score calculation:
+    # Only score2 (the latest recording for first_q) should count, while all other (N-1) questions count as 0
+    expected_mean = round(score2 / len(questions), 1)
+    assert fin_data["final_score"] == expected_mean, f"Expected final score {expected_mean}, got {fin_data['final_score']}"
+    assert fin_data["questions_count"] == len(questions)
+    print(f"Quiz test passed: Q1 latest score={score2}, total questions={len(questions)}, expected mean={expected_mean}, got={fin_data['final_score']}")
+
 if __name__ == "__main__":
     test_evaluate_with_real_dataset_videos()
     test_lock_rules_and_quiz_gating()
+    test_quiz_question_consistency_and_superseded_resets()

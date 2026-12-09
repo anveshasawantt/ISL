@@ -18,7 +18,6 @@ export const PracticePage: React.FC = () => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
-  const [isLooping, setIsLooping] = useState<boolean>(true);
 
   // Webcam & recording state
   const [isCameraActive, setIsCameraActive] = useState<boolean>(false);
@@ -39,6 +38,9 @@ export const PracticePage: React.FC = () => {
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [evalResult, setEvalResult] = useState<EvaluateResponse | null>(null);
   const [evalError, setEvalError] = useState<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const recordingStartTimeRef = useRef<number>(0);
+  const countdownIntervalRef = useRef<any>(null);
 
   // 1. Initial Load: Fetch lessons and resolve route
   useEffect(() => {
@@ -108,7 +110,7 @@ export const PracticePage: React.FC = () => {
     setCameraError(null);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: 640, height: 480, facingMode: 'user' },
+        video: { width: 640, height: 480, frameRate: { ideal: 30 }, facingMode: 'user' },
         audio: false,
       });
       mediaStreamRef.current = stream;
@@ -166,12 +168,66 @@ export const PracticePage: React.FC = () => {
     }
   };
 
-  const toggleLoop = () => {
-    setIsLooping(!isLooping);
+  const resetVideoControls = () => {
     if (videoRef.current) {
-      videoRef.current.loop = !isLooping;
+      videoRef.current.pause();
+      videoRef.current.currentTime = 0;
+      videoRef.current.playbackRate = 1.0;
     }
+    setIsPlaying(false);
+    setPlaybackSpeed(1.0);
   };
+
+  const resetPractice = () => {
+    if (countdownIntervalRef.current) {
+      clearInterval(countdownIntervalRef.current);
+      countdownIntervalRef.current = null;
+    }
+    setCountdown(null);
+
+    if (timerIntervalRef.current) {
+      clearInterval(timerIntervalRef.current);
+      timerIntervalRef.current = null;
+    }
+
+    if (mediaRecorderRef.current) {
+      mediaRecorderRef.current.ondataavailable = null;
+      mediaRecorderRef.current.onstop = null;
+      if (mediaRecorderRef.current.state === 'recording') {
+        mediaRecorderRef.current.stop();
+      }
+      mediaRecorderRef.current = null;
+    }
+    recordedChunksRef.current = [];
+    setIsRecording(false);
+    setSecondsRemaining(recordLength);
+
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setIsAnalyzing(false);
+    setEvalResult(null);
+    setEvalError(null);
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'r' || e.key === 'R') {
+        if (
+          document.activeElement &&
+          ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)
+        ) {
+          return;
+        }
+        if (isCameraActive) {
+          resetPractice();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isCameraActive, recordLength]);
 
   // 4. Recording Workflow
   const handleStartRecording = () => {
@@ -180,10 +236,11 @@ export const PracticePage: React.FC = () => {
     setCountdown(3);
 
     let count = 3;
-    const countInterval = setInterval(() => {
+    countdownIntervalRef.current = setInterval(() => {
       count -= 1;
       if (count === 0) {
-        clearInterval(countInterval);
+        clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
         setCountdown(null);
         beginRecordingSession();
       } else {
@@ -196,8 +253,13 @@ export const PracticePage: React.FC = () => {
     if (!mediaStreamRef.current) return;
 
     recordedChunksRef.current = [];
-    const options = { mimeType: 'video/webm' };
-    const recorder = new MediaRecorder(mediaStreamRef.current, options);
+    const options = { mimeType: 'video/webm', videoBitsPerSecond: 1500000 };
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(mediaStreamRef.current, options);
+    } catch (e) {
+      recorder = new MediaRecorder(mediaStreamRef.current);
+    }
 
     recorder.ondataavailable = (event) => {
       if (event.data && event.data.size > 0) {
@@ -206,11 +268,13 @@ export const PracticePage: React.FC = () => {
     };
 
     recorder.onstop = () => {
+      const durationMs = performance.now() - recordingStartTimeRef.current;
       const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
-      uploadForEvaluation(blob);
+      uploadForEvaluation(blob, durationMs);
     };
 
     mediaRecorderRef.current = recorder;
+    recordingStartTimeRef.current = performance.now();
     recorder.start(100);
     setIsRecording(true);
     setSecondsRemaining(recordLength);
@@ -234,15 +298,19 @@ export const PracticePage: React.FC = () => {
   };
 
   // 5. Upload & Evaluation
-  const uploadForEvaluation = async (blob: Blob) => {
+  const uploadForEvaluation = async (blob: Blob, durationMs: number) => {
     setIsAnalyzing(true);
     setEvalError(null);
+
+    const abortController = new AbortController();
+    abortControllerRef.current = abortController;
 
     const formData = new FormData();
     formData.append('video', blob, 'practice.webm');
     formData.append('category', currentCategory);
     formData.append('sign', currentSign);
     formData.append('mode', 'practice');
+    formData.append('duration_ms', durationMs.toString());
 
     try {
       const token = localStorage.getItem('isl_token');
@@ -252,6 +320,7 @@ export const PracticePage: React.FC = () => {
           Authorization: `Bearer ${token}`,
         },
         body: formData,
+        signal: abortController.signal,
       });
 
       const data = await response.json();
@@ -263,9 +332,13 @@ export const PracticePage: React.FC = () => {
       const refreshed = await apiFetch<LessonsResponse>('/lessons');
       setLessons(refreshed);
     } catch (err: any) {
+      if (err.name === 'AbortError') {
+        return;
+      }
       setEvalError(err.message || 'Error uploading and processing video');
     } finally {
       setIsAnalyzing(false);
+      abortControllerRef.current = null;
     }
   };
 
@@ -377,7 +450,6 @@ export const PracticePage: React.FC = () => {
                   src={`/api/tutorial/${currentCategory}/${encodeURIComponent(currentSign)}`}
                   muted
                   autoPlay
-                  loop={isLooping}
                   playsInline
                   controlsList="nodownload"
                   onPlay={() => setIsPlaying(true)}
@@ -416,14 +488,13 @@ export const PracticePage: React.FC = () => {
                 ))}
               </div>
 
-              {/* Loop Toggle */}
+              {/* Reset Video Button */}
               <button
-                onClick={toggleLoop}
-                className={`nb-btn px-3 py-1 text-[11px] font-bold ${
-                  isLooping ? 'bg-[#D8F3DC] text-[#1B4332]' : 'bg-gray-200 text-gray-600'
-                }`}
+                onClick={resetVideoControls}
+                className="nb-btn bg-[#FFE5D9] text-[#C1121F] px-3 py-1 text-[11px] font-bold uppercase hover:bg-[#FCD5CE]"
+                title="Reset Video"
               >
-                LOOP: {isLooping ? 'ON' : 'OFF'}
+                RESET VIDEO
               </button>
             </div>
           </div>
@@ -448,11 +519,22 @@ export const PracticePage: React.FC = () => {
               <h2 className="text-base font-extrabold uppercase tracking-tight text-[#1A1A24]">
                 CAMERA & EVALUATION
               </h2>
-              {isCameraActive && (
-                <span className="bg-[#D8F3DC] text-[#1B4332] border border-[#1A1A24] text-[10px] font-bold px-2 py-0.5 rounded uppercase">
-                  LIVE FEED
-                </span>
-              )}
+              <div className="flex items-center gap-2">
+                {isCameraActive && (
+                  <button
+                    onClick={resetPractice}
+                    className="nb-btn bg-[#FFE5D9] text-[#C1121F] px-2.5 py-1 text-[10px] font-bold uppercase hover:bg-[#FCD5CE]"
+                    title="Reset practice / recording (Shortcut: R)"
+                  >
+                    RESET (R)
+                  </button>
+                )}
+                {isCameraActive && (
+                  <span className="bg-[#D8F3DC] text-[#1B4332] border border-[#1A1A24] text-[10px] font-bold px-2 py-0.5 rounded uppercase">
+                    LIVE FEED
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* Camera Permission or Access Error */}
@@ -619,6 +701,28 @@ export const PracticePage: React.FC = () => {
                       >
                         {evalResult.feedback_details?.status_title || evalResult.feedback_text}
                       </div>
+                    </div>
+
+                    {/* Detected Sign Indicator */}
+                    <div className={`mb-3 px-3 py-2 border-2 border-[#1A1A24] rounded-lg font-bold text-xs uppercase ${
+                      evalResult.detected_sign && evalResult.detected_sign.toLowerCase() !== currentSign.toLowerCase()
+                        ? 'bg-[#FFE5D9] text-[#C1121F]'
+                        : 'bg-[#F0EFEB] text-gray-700'
+                    }`}>
+                      {evalResult.detected_sign && evalResult.detected_sign.toLowerCase() !== currentSign.toLowerCase() ? (
+                        <span>
+                          LOOKS LIKE: <span className="font-extrabold underline">{evalResult.detected_sign}</span>
+                          {evalResult.detected_confidence ? ` (${Math.round(evalResult.detected_confidence * 100)}%)` : ''}
+                        </span>
+                      ) : evalResult.detected_sign && evalResult.detected_sign.toLowerCase() === currentSign.toLowerCase() ? (
+                        <span className="text-[#1B4332]">
+                          MATCHED TARGET SIGN: {currentSign}
+                        </span>
+                      ) : (
+                        <span className="text-gray-500">
+                          COULD NOT MATCH ANY SIGN CLEARLY
+                        </span>
+                      )}
                     </div>
 
                     {/* Detailed Instructional Feedback */}

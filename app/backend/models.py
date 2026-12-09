@@ -54,6 +54,7 @@ class QuizResult(Base):
     sign = Column(String(100), nullable=False)
     score = Column(Integer, nullable=False)
     passed = Column(Boolean, nullable=False)
+    superseded = Column(Boolean, default=False, nullable=False)
     timestamp = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     quiz_attempt = relationship("QuizAttempt", back_populates="results")

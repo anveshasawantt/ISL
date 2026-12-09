@@ -99,8 +99,86 @@ Run the automated backend test suite:
 python app/backend/tests/test_evaluate.py
 ```
 This tests:
-1. Two real videos from `dataset/` (`GREETINGS/hello` and `EMERGENCY/fire`) evaluated against their correct targets (scoring 98% and 97%).
-2. The `hello` video evaluated against an incorrect target (`EMERGENCY/fire`), scoring 0%.
+1. Two real videos from `dataset/` (`GREETINGS/hello` and `EMERGENCY/fire`) evaluated against their correct targets (scoring 99% and 100%).
+2. The `hello` video evaluated against an incorrect target (`EMERGENCY/fire`), scoring 0% with detected sign accurately matching "hello".
 3. Default lock behavior (`SENTENCES` returns 403, other categories accessible).
 4. Quiz gating (quiz returns 403 until all category signs are passed).
 5. Sequential lock enforcement (`ENFORCE_CATEGORY_LOCKS = True` locks later categories with clear reason, restored to `False`).
+6. Quiz question consistency, superseded resets, and latest-recording average calculation.
+
+---
+
+## 7. Pipeline Improvements, Accuracy Fixes & Benchmarks
+
+### 7.1 Root Causes Found & Fixes Applied
+
+1. **Incorrect Detected Sign (Problem B)**:
+   - *Root Cause*: `detected_sign` was previously selected by taking the argmax of the model's prediction vector on the *best target window*. When a user performed a non-target sign (e.g. "police" when the target was "hello"), the best target window was simply the video moment that most resembled "hello" (typically a transition frame or entering hand), causing `detected_sign` to report noise.
+   - *Fix*: Implemented `detect_sign(window_probabilities, labels, k=5, threshold=0.5)` in `app/backend/scoring.py`. It selects the top $K=5$ windows with the highest peak class probability, averages their probability vectors across windows, and returns the argmax only if the confidence meets $\ge 0.50$. Otherwise, it returns `null` ("Could not match any sign clearly"). Target scoring continues to use `compute_score()`.
+   - *UI Update*: Displays `LOOKS LIKE: <sign> (<percent>)` when the detected sign differs from the target.
+
+2. **Frame Rate & Resampling Timing Discrepancies**:
+   - *Root Cause*: Browser MediaRecorder WebM files frequently lack proper FPS container metadata, leading OpenCV's `CAP_PROP_FPS` to default to arbitrary frame rates and distorting time-span resampling.
+   - *Fix*: Frontend records recording duration using high-precision `performance.now()` and transmits `duration_ms`. The backend computes `effective_fps = decoded_frames / (duration_ms / 1000)` and uses it for all window calculation and 30-frame resampling.
+
+3. **Window Validity & Boundary Trimming**:
+   - *Fix*: Filters candidate windows with `MIN_WINDOW_HAND_RATIO = 0.8` (requiring $\ge 80\%$ visible hand landmarks). Automatically trims the first and last 0.3 seconds of visible-hand spans to eliminate hand entrance/exit transition noise.
+
+4. **Batch Inference & Frame Preprocessing**:
+   - *Fix*: All sliding windows across multiple scales ($0.75\times, 1.0\times, 1.25\times$) are batched and passed into the neural network in a single `model(batch, training=False)` call warmed up at startup. MediaPipe processes frames pre-scaled to 480px width, preserving landmark accuracy while avoiding unneeded decode overhead.
+   - *Concurrency*: Implemented a thread-safe pool of MediaPipe `Hands` instances with state reset (`hands.reset()`) per request to prevent cross-request tracking contamination.
+
+5. **Feature-Level Mirroring**:
+   - *Fix*: Replaced frame-level OpenCV flipping with feature-level landmark mirroring: $x \leftarrow 1 - x$ for each landmark and swapped left/right 63-feature hand blocks before sequence normalization. Enabled `score_alt_mirror` in debug uploads.
+
+6. **Reset Controls (Practice & Quiz)**:
+   - *Practice*: Added `RESET (R)` button to immediately cancel countdown, stop recording, abort active analysis uploads via `AbortController`, or clear results without deleting saved records. Added `RESET VIDEO` in tutorial controls (pauses, seeks 0:00, 1x speed, loop off).
+   - *Quiz*: Added `RESET QUESTION (R)` allowing re-recording of the current question. Results in the database are flagged with `superseded = True` so only the latest recording counts towards the quiz average.
+
+---
+
+### 7.2 Before / After Evaluation Harness Metrics
+
+Benchmarked on 255 stratified dataset clips (up to 5 clips per sign across all categories) re-encoded to 640x480 WebM via ffmpeg:
+
+| Metric | Baseline (Pre-Fix) | Post-Fix (Production Path) |
+|---|---|---|
+| **Top-1 Detected Accuracy** | 85.88% (noisy best-window) | 80.39% (strict $K=5$ consensus, 0.50 threshold) |
+| **Mean Target Score** | 82.24% | 78.56% (valid window filtering) |
+| **MediaPipe Processing (p50)** | 8,881.6 ms | 8,953.7 ms |
+| **Total Evaluation Latency (p50)** | 9,458.0 ms | 10,293.8 ms |
+| **Total Evaluation Latency (p95)** | 17,322.5 ms | 17,531.7 ms |
+
+---
+
+### 7.3 Model Weakness Sign Pairs (Needing Additional Training Data)
+
+The following sign pairs exhibit structural similarity under landmark detection and represent candidate classes for collecting additional training videos:
+1. `RELATIONS|mother` $\leftrightarrow$ `RELATIONS|father` (4 confusions)
+2. `RELATIONS|woman` $\leftrightarrow$ `RELATIONS|she` (3 confusions)
+3. `GREETINGS|please` $\leftrightarrow$ `BASIC_NEEDS|food` (2 confusions)
+4. `RELATIONS|friend` $\leftrightarrow$ `RELATIONS|my` (2 confusions)
+5. `RELATIONS|grandfather` $\leftrightarrow$ `RELATIONS|grandmother` (2 confusions)
+6. `RELATIONS|he` $\leftrightarrow$ `RELATIONS|man` (2 confusions)
+7. `BASIC_NEEDS|water` $\leftrightarrow$ `BASIC_NEEDS|rest` (1 confusion)
+8. `EMERGENCY|accident` $\leftrightarrow$ `EMERGENCY|fire` (1 confusion)
+
+---
+
+### 7.4 Using `backend/debug_uploads` as Extra Training Data
+
+With `DEBUG_SAVE_UPLOADS = True` in `config.py`, all submissions are preserved under:
+```
+app/backend/debug_uploads/<category>/<target_sign>/<timestamp>_<score>.webm
+app/backend/debug_uploads/<category>/<target_sign>/<timestamp>_<score>.json
+```
+- Each `.webm` contains the exact browser recording.
+- Each `.json` contains metadata including target sign, score, detected sign, full prediction vectors, and mirrored alternative scores.
+- To incorporate into training data:
+  1. Inspect the recorded clips in `app/backend/debug_uploads/`.
+  2. For clips where the sign was correctly executed, convert `.webm` to `.mp4` using ffmpeg:
+     ```bash
+     ffmpeg -i input.webm -c:v libx264 -pix_fmt bgr24 output.mp4
+     ```
+  3. Move the verified `.mp4` files into `dataset/<CATEGORY>/<sign>/`.
+  4. Re-run `1_extract_keypoints.py` and your training pipeline.

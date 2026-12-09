@@ -35,6 +35,11 @@ export const QuizPage: React.FC = () => {
   // Per question flash & status
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [questionFlash, setQuestionFlash] = useState<{ score: number; band: string; feedback: string } | null>(null);
+  const [questionResult, setQuestionResult] = useState<{ score: number; band: string; feedback: string } | null>(null);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const recordingStartTimeRef = useRef<number>(0);
+  const countdownIntervalRef = useRef<any>(null);
 
   // Completed Quiz Results
   const [finalResult, setFinalResult] = useState<QuizFinishResponse | null>(null);
@@ -68,7 +73,7 @@ export const QuizPage: React.FC = () => {
     setCameraError(null);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: 640, height: 480, facingMode: 'user' },
+        video: { width: 640, height: 480, frameRate: { ideal: 30 }, facingMode: 'user' },
         audio: false,
       });
       mediaStreamRef.current = stream;
@@ -120,6 +125,7 @@ export const QuizPage: React.FC = () => {
       setQuizAttemptId(data.quiz_attempt_id);
       setActiveCategory(data.category);
       setQuestions(data.questions);
+      setQuestionResult(null);
 
       await startCamera();
     } catch (err: any) {
@@ -128,12 +134,14 @@ export const QuizPage: React.FC = () => {
   };
 
   const handleRecordQuestion = () => {
+    setQuestionResult(null);
     setCountdown(3);
     let count = 3;
-    const interval = setInterval(() => {
+    countdownIntervalRef.current = setInterval(() => {
       count -= 1;
       if (count === 0) {
-        clearInterval(interval);
+        clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
         setCountdown(null);
         startRecordingAudioVisual();
       } else {
@@ -145,7 +153,13 @@ export const QuizPage: React.FC = () => {
   const startRecordingAudioVisual = () => {
     if (!mediaStreamRef.current) return;
     recordedChunksRef.current = [];
-    const recorder = new MediaRecorder(mediaStreamRef.current, { mimeType: 'video/webm' });
+    const options = { mimeType: 'video/webm', videoBitsPerSecond: 1500000 };
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(mediaStreamRef.current, options);
+    } catch (e) {
+      recorder = new MediaRecorder(mediaStreamRef.current);
+    }
 
     recorder.ondataavailable = (e) => {
       if (e.data && e.data.size > 0) {
@@ -154,11 +168,13 @@ export const QuizPage: React.FC = () => {
     };
 
     recorder.onstop = () => {
+      const durationMs = performance.now() - recordingStartTimeRef.current;
       const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
-      submitQuestionAnswer(blob);
+      submitQuestionAnswer(blob, durationMs, currentQuestionIndex);
     };
 
     mediaRecorderRef.current = recorder;
+    recordingStartTimeRef.current = performance.now();
     recorder.start(100);
     setIsRecording(true);
     setSecondsRemaining(recordLength);
@@ -181,17 +197,21 @@ export const QuizPage: React.FC = () => {
     setIsRecording(false);
   };
 
-  const submitQuestionAnswer = async (blob: Blob) => {
+  const submitQuestionAnswer = async (blob: Blob, durationMs: number, questionIdx: number) => {
     if (!activeCategory || !quizAttemptId) return;
     setIsAnalyzing(true);
 
-    const targetSign = questions[currentQuestionIndex];
+    const targetSign = questions[questionIdx];
+    const abortController = new AbortController();
+    abortControllerRef.current = abortController;
+
     const formData = new FormData();
     formData.append('video', blob, 'quiz_attempt.webm');
     formData.append('category', activeCategory);
     formData.append('sign', targetSign);
     formData.append('mode', 'quiz');
     formData.append('quiz_attempt_id', quizAttemptId.toString());
+    formData.append('duration_ms', durationMs.toString());
 
     try {
       const token = localStorage.getItem('isl_token');
@@ -199,6 +219,7 @@ export const QuizPage: React.FC = () => {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
         body: formData,
+        signal: abortController.signal,
       });
 
       const data = await response.json();
@@ -211,15 +232,19 @@ export const QuizPage: React.FC = () => {
         band: data.band,
         feedback: data.feedback_text,
       });
-
-      setTimeout(() => {
-        setQuestionFlash(null);
-        goToNextQuestion();
-      }, 1500);
+      setQuestionResult({
+        score: data.score,
+        band: data.band,
+        feedback: data.feedback_text,
+      });
     } catch (err: any) {
+      if (err.name === 'AbortError') {
+        return;
+      }
       setError(err.message || 'Error processing question');
     } finally {
       setIsAnalyzing(false);
+      abortControllerRef.current = null;
     }
   };
 
@@ -370,13 +395,15 @@ export const QuizPage: React.FC = () => {
             </div>
           </div>
 
-          <button
-            onClick={handleSkipQuestion}
-            disabled={isRecording || isAnalyzing}
-            className="nb-btn bg-[#FFE5D9] text-[#C1121F] px-4 py-1.5 font-bold text-xs uppercase"
-          >
-            SKIP QUESTION (0 PTS)
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleSkipQuestion}
+              disabled={isRecording || isAnalyzing}
+              className="nb-btn bg-white text-gray-700 px-4 py-1.5 font-bold text-xs uppercase hover:bg-gray-100"
+            >
+              SKIP QUESTION (0 PTS)
+            </button>
+          </div>
         </div>
 
         {/* Question Prompt */}
@@ -465,6 +492,34 @@ export const QuizPage: React.FC = () => {
             )}
           </div>
 
+          {/* Scored Result & Next Question Action */}
+          {questionResult && !isRecording && !isAnalyzing && (
+            <div className="w-full mt-3 p-3 bg-white border-2 border-[#1A1A24] rounded-lg flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <span className="text-2xl font-black font-mono text-[#1A1A24]">
+                  {questionResult.score}%
+                </span>
+                <span className={`px-2.5 py-1 text-[11px] font-bold uppercase rounded border border-[#1A1A24] ${
+                  questionResult.score >= 70 ? 'bg-[#D8F3DC] text-[#1B4332]' : 'bg-[#FFE5D9] text-[#C1121F]'
+                }`}>
+                  {questionResult.feedback}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => {
+                    setQuestionResult(null);
+                    setQuestionFlash(null);
+                    goToNextQuestion();
+                  }}
+                  className="nb-btn bg-[#D8F3DC] text-[#1B4332] px-4 py-1.5 font-bold text-xs uppercase hover:bg-[#B7E4C7]"
+                >
+                  {currentQuestionIndex + 1 < questions.length ? 'NEXT QUESTION' : 'FINISH QUIZ'}
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Controls Bar */}
           <div className="w-full mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-gray-200 pt-3">
             <div className="flex items-center gap-2">
@@ -495,9 +550,9 @@ export const QuizPage: React.FC = () => {
               </button>
             ) : (
               <button
-                disabled={countdown !== null || isAnalyzing}
+                disabled={countdown !== null || isAnalyzing || questionResult !== null}
                 onClick={handleRecordQuestion}
-                className="nb-btn bg-[#D8F3DC] text-[#1B4332] px-5 py-2 font-bold text-xs uppercase hover:bg-[#B7E4C7]"
+                className="nb-btn bg-[#D8F3DC] text-[#1B4332] px-5 py-2 font-bold text-xs uppercase hover:bg-[#B7E4C7] disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 RECORD ANSWER
               </button>

@@ -1,4 +1,5 @@
 import json
+import time
 import random
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List
@@ -41,7 +42,7 @@ from auth import (
     get_current_user,
     get_optional_user
 )
-from scoring import compute_score
+from scoring import compute_score, detect_sign
 from ml import get_model_and_labels, evaluate_video
 from lessons import registry
 from streaming import range_requests_response
@@ -175,9 +176,11 @@ async def evaluate(
     sign: str = Form(...),
     mode: str = Form(...),  # "practice" or "quiz"
     quiz_attempt_id: Optional[int] = Form(None),
+    duration_ms: Optional[float] = Form(None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    t_ep_start = time.time()
     if category in COMING_SOON_CATEGORIES:
         raise HTTPException(status_code=403, detail="Category is coming soon")
 
@@ -204,14 +207,12 @@ async def evaluate(
     # Check if sign has a model
     matched_label = registry.sign_to_model_label.get(category, {}).get(sign)
     if not matched_label:
-        # Search case-insensitively or normalized
         from lessons import normalize_text
         norm_sign = normalize_text(sign)
         for s_name, lbl in registry.sign_to_model_label.get(category, {}).items():
             if s_name.lower() == sign.lower() or normalize_text(s_name) == norm_sign:
                 matched_label = lbl
                 break
-            # Also check if model label matches sign
             if lbl:
                 _, lbl_s = lbl.split("|")
                 if normalize_text(lbl_s) == norm_sign:
@@ -221,17 +222,20 @@ async def evaluate(
     if not matched_label:
         raise HTTPException(status_code=400, detail="No trained model for this sign yet")
 
+    t_rec_start = time.time()
     video_bytes = await video.read()
+    t_rec = time.time() - t_rec_start
+
     eval_result = evaluate_video(
         video_bytes=video_bytes,
         filename=video.filename or "recording.webm",
         target_category=category,
         target_sign=sign,
+        duration_ms=duration_ms,
         mirror_input=MIRROR_INPUT
     )
 
     if "error" in eval_result:
-        # Hand check failed (fewer than 10 frames with hands) - do not store attempt
         return {
             "error": eval_result["error"],
             "score": 0,
@@ -242,7 +246,8 @@ async def evaluate(
                 "summary": "Hands were not clearly detected in the camera frame. Please position both hands visibly and try recording again.",
                 "tips": ["Ensure your hands are fully in front of the camera.", "Check lighting conditions in the room."],
                 "passed": False
-            }
+            },
+            "timings_ms": eval_result.get("timings_ms", {})
         }
 
     window_probabilities = eval_result["window_probabilities"]
@@ -260,24 +265,16 @@ async def evaluate(
     score = compute_score(window_probabilities, target_idx)
     passed = (score >= PASS_THRESHOLD)
 
-    # Determine best window prediction
-    window_target_probs = [w[target_idx] for w in window_probabilities]
-    best_window_idx = int(np.argmax(window_target_probs))
-    best_window_preds = window_probabilities[best_window_idx]
+    # Detect sign using isolated function (K=5 top max-probability windows)
+    detected_raw, detected_conf, top3_predictions = detect_sign(window_probabilities, labels)
     
-    top_class_idx = int(np.argmax(best_window_preds))
-    top_label_str = str(labels[top_class_idx])
-    if "|" in top_label_str:
-        detected_cat, detected_sign = top_label_str.split("|")
+    if detected_raw:
+        if "|" in detected_raw:
+            detected_cat, detected_sign = detected_raw.split("|")
+        else:
+            detected_cat, detected_sign = category, detected_raw
     else:
-        detected_cat, detected_sign = category, top_label_str
-
-    # Top 3 predictions on the best window
-    top3_indices = np.argsort(best_window_preds)[-min(3, len(best_window_preds)):][::-1]
-    top3_predictions = [
-        {"label": str(labels[i]), "probability": round(float(best_window_preds[i]), 4)}
-        for i in top3_indices
-    ]
+        detected_cat, detected_sign = None, None
 
     from scoring import generate_detailed_feedback
     detailed_fb = generate_detailed_feedback(
@@ -288,7 +285,8 @@ async def evaluate(
         category=category
     )
 
-    # Save attempt in database
+    # Save attempt in database (measuring DB timing)
+    t_db_start = time.time()
     attempt = Attempt(
         user_id=current_user.id,
         category=category,
@@ -301,30 +299,74 @@ async def evaluate(
     db.add(attempt)
 
     if mode == "quiz" and quiz_attempt_id:
+        # Mark any previous results for this question in this quiz attempt as superseded
+        db.query(QuizResult).filter(
+            QuizResult.quiz_attempt_id == quiz_attempt_id,
+            QuizResult.sign == sign
+        ).update({"superseded": True})
+
         quiz_res = QuizResult(
             quiz_attempt_id=quiz_attempt_id,
             sign=sign,
             score=score,
             passed=passed,
+            superseded=False,
             timestamp=datetime.now(timezone.utc)
         )
         db.add(quiz_res)
 
     db.commit()
+    t_db = time.time() - t_db_start
 
     # Recalculate progress
     updated_progress = registry.get_user_progress(user_id=current_user.id, db=db, enforce_locks=config.ENFORCE_CATEGORY_LOCKS)
     updated_cat_info = next((c for c in updated_progress["categories"] if c["name"] == category), None)
 
+    # DEBUG_SAVE_UPLOADS: Save recording and probability vectors to debug_uploads
+    if config.DEBUG_SAVE_UPLOADS:
+        try:
+            ts_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            debug_dir = config.BACKEND_DIR / "debug_uploads" / category / sign
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            video_file_debug = debug_dir / f"{ts_str}_{score}.webm"
+            json_file_debug = debug_dir / f"{ts_str}_{score}.json"
+            with open(video_file_debug, "wb") as f_vid:
+                f_vid.write(video_bytes)
+            with open(json_file_debug, "w") as f_json:
+                json.dump({
+                    "category": category,
+                    "target_sign": sign,
+                    "score": score,
+                    "passed": passed,
+                    "detected_sign": detected_sign,
+                    "detected_category": detected_cat,
+                    "detected_confidence": detected_conf,
+                    "score_alt_mirror": eval_result.get("score_alt_mirror"),
+                    "window_probabilities": window_probabilities.tolist() if hasattr(window_probabilities, "tolist") else window_probabilities,
+                    "labels": [str(l) for l in labels]
+                }, f_json)
+        except Exception as e:
+            print(f"[DEBUG_SAVE_UPLOADS Error] {e}")
+
+    t_ep_total = time.time() - t_ep_start
+    timings_res = eval_result.get("timings_ms", {})
+    timings_res["receive"] = round(t_rec * 1000.0, 1)
+    timings_res["db_write"] = round(t_db * 1000.0, 1)
+    timings_res["total_pipeline"] = round(t_ep_total * 1000.0, 1)
+    print(f"[TIMINGS] Pipeline timings (ms): {timings_res}")
+
     return {
         "score": score,
+        "score_alt_mirror": eval_result.get("score_alt_mirror"),
         "band": detailed_fb["band"],
         "feedback_text": detailed_fb["status_title"],
         "feedback_details": detailed_fb,
         "passed": passed,
         "detected_sign": detected_sign,
         "detected_category": detected_cat,
+        "detected_confidence": detected_conf,
         "top3": top3_predictions,
+        "timings_ms": timings_res,
         "category_completion": {
             "name": category,
             "signs_passed": updated_cat_info["signs_passed"] if updated_cat_info else 0,
@@ -334,6 +376,7 @@ async def evaluate(
         },
         "overall_progress": updated_progress["overall_progress"]
     }
+
 
 # ----------------- QUIZ API -----------------
 
@@ -411,7 +454,10 @@ def finish_quiz(
         pass
 
     questions = json.loads(quiz_attempt.questions_json)
-    existing_results = db.query(QuizResult).filter(QuizResult.quiz_attempt_id == quiz_id).all()
+    existing_results = db.query(QuizResult).filter(
+        QuizResult.quiz_attempt_id == quiz_id,
+        QuizResult.superseded == False
+    ).all()
     answered_map = {r.sign: r.score for r in existing_results}
 
     # Add skipped questions with 0 score
