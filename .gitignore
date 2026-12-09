@@ -1,0 +1,7 @@
+*.mp4
+*.mov
+*.avi
+*.mkv
+*_aug.npy
+__pycache__/
+*.pyc
